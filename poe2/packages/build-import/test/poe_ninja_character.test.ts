@@ -90,6 +90,7 @@ describe("poe.ninja/poe2 direct R-08 character URL import", () => {
     assert.equal(isPoeNinjaCharacterUrl(buildsUrl), true);
     assert.equal(classifyImportInput(buildsUrl).kind, "poe_ninja");
     assert.deepEqual(parsePoeNinjaCharacterUrl(buildsUrl), {
+      routeKind: "builds",
       leagueSlug: "forbiddenrites",
       account: "Keiriel-1675",
       characterName: "WallOfFleshV",
@@ -103,6 +104,7 @@ describe("poe.ninja/poe2 direct R-08 character URL import", () => {
     assert.equal(isPoeNinjaCharacterUrl(profileUrl), true);
     assert.equal(classifyImportInput(profileUrl).kind, "poe_ninja");
     assert.deepEqual(parsePoeNinjaCharacterUrl(profileUrl), {
+      routeKind: "profile",
       leagueSlug: "forbiddenrites",
       account: "jarovva-5539",
       characterName: "demonszkieletor",
@@ -113,6 +115,7 @@ describe("poe.ninja/poe2 direct R-08 character URL import", () => {
     const buildsFragUrl =
       "https://poe.ninja/poe2/builds/forbiddenrites/character/Keiriel#1675/WallOfFleshV#123/section";
     assert.deepEqual(parsePoeNinjaCharacterUrl(buildsFragUrl), {
+      routeKind: "builds",
       leagueSlug: "forbiddenrites",
       account: "Keiriel-1675",
       characterName: "WallOfFleshV",
@@ -122,6 +125,7 @@ describe("poe.ninja/poe2 direct R-08 character URL import", () => {
     const pctHashUrl =
       "https://poe2.ninja/builds/forbiddenrites/character/Keiriel%231675/WallOfFleshV";
     assert.deepEqual(parsePoeNinjaCharacterUrl(pctHashUrl), {
+      routeKind: "builds",
       leagueSlug: "forbiddenrites",
       account: "Keiriel-1675",
       characterName: "WallOfFleshV",

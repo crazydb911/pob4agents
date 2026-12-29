@@ -394,10 +394,91 @@ function buildOverviewCodeUrl(
   return `${baseUrl}/pob/raw/overview/code?${query.toString()}`;
 }
 
+function buildProfileCodeUrl(baseUrl: string, parsed: ParsedPoeNinjaCharacterUrl): string {
+  return `${baseUrl}/pob/raw/profile/code/${encodeURIComponent(parsed.account)}/${encodeURIComponent(parsed.leagueSlug)}/${encodeURIComponent(parsed.characterName)}`;
+}
+
+type FetchPoeNinjaCodeResult =
+  | { readonly kind: "ok"; readonly build: ResolvedPoeNinjaCharacterBuild }
+  | { readonly kind: "not_found" };
+
+async function fetchPoeNinjaCodeEndpoint(
+  rawUrl: string,
+  codeUrl: string,
+  client: NetHttpClient,
+  guardOptions: UrlGuardOptions,
+  timeoutMs: number,
+): Promise<FetchPoeNinjaCodeResult> {
+  assertNotOffline(client, codeUrl);
+
+  const resp = await fetchPublicHttps(client, codeUrl, {
+    allowLoopbackForTest: guardOptions.allowLoopbackForTest,
+    resolveHost: guardOptions.resolveHost,
+    headers: CODE_FETCH_HEADERS,
+    timeoutMs,
+    maxBytes: MAX_SHARE_XML_BYTES,
+  });
+
+  if (isBlockedFetchResponse(resp)) {
+    throw buildPoeNinjaBlockedError(rawUrl, resp, client);
+  }
+
+  if (resp.status === 404) {
+    return { kind: "not_found" };
+  }
+
+  if (resp.status !== 200) {
+    const safeUrl = echoUrl(client.redact(rawUrl));
+    throw new AppError(
+      "POE2-IMPORT-ERROR",
+      "ImportError",
+      `[POE2-FETCH-HTTP-ERROR] poe.ninja PoB2 export for '${safeUrl}' returned HTTP ${resp.status}. ${COPY_POB_GUIDANCE}`,
+      {
+        exitCode: EXIT_CODES.INVALID_ARGS,
+        hint: COPY_POB_GUIDANCE,
+        details: { status: resp.status, url: safeUrl },
+      },
+    );
+  }
+
+  const rawBody = resp.body.toString("utf8");
+  if (looksLikeHtmlChallengePage(rawBody)) {
+    throw buildPoeNinjaBlockedError(rawUrl, resp, client);
+  }
+
+  const code = trimOuterChars(rawBody.trim(), '"').trim();
+  const decoded = decodeBuildPayloadPure(code, "poe_ninja", rawUrl);
+  const squireSignals = parseSquireSignalsFromXml(decoded.xml);
+  const warnings =
+    (squireSignals.hasAscendancyNode || squireSignals.hasSquireSkill) &&
+    !squireSignals.hasSquireItemSet
+      ? [
+          "poe.ninja PoB2 export does not include Knight Squire's 6-slot equipment (character JSON is internal/Cloudflare-gated); import via PoB2 XML/pobb.in with a [Squire] ItemSet or d2core with squireGear.",
+        ]
+      : [];
+  return {
+    kind: "ok",
+    build: {
+      xml: decoded.xml,
+      code: decoded.code,
+      sourceKind: "poe_ninja_url",
+      sourceLabel: rawUrl,
+      downloadUrl: codeUrl,
+      warnings,
+      stats: {},
+      summary: {},
+    },
+  };
+}
+
 /**
  * R-08-compliant direct API resolver for `poe.ninja/poe2` character URLs:
- * 1. Resolves league slug -> `snapshotName` via `/api/data/snapshot-versions` (with 15m TTL cache).
- * 2. Fetches raw PoB2 share code via `/pob/raw/overview/code` and validates `<PathOfBuilding2>`.
+ * 1. For `/profile/` URLs without `timeMachine`, tries the live PoB2 profile export endpoint
+ *    `/pob/raw/profile/code/<account>/<leagueSlug>/<characterName>` first (works even for
+ *    characters not indexed in public ladder snapshots), falling back to overview snapshots on 404.
+ * 2. For `/builds/` URLs (or any URL with `timeMachine`), resolves league slug -> `snapshotName`
+ *    via `/api/data/snapshot-versions` (15m TTL cache) and fetches `/pob/raw/overview/code`,
+ *    falling back to `/pob/raw/profile/code/...` once on 404 when `timeMachine` is absent.
  */
 export async function resolvePoeNinjaCharacterBuild(
   rawUrl: string,
@@ -419,6 +500,23 @@ export async function resolvePoeNinjaCharacterBuild(
     });
   const useDiskCache =
     (!isLoopbackUrl(baseUrl) && !client.hasCustomTransport) || client.hasExplicitCacheDir;
+
+  const routeKind = parsed.routeKind ?? "builds";
+  const canUseLiveProfileEndpoint = parsed.timeMachine === undefined;
+  const profileCodeUrl = buildProfileCodeUrl(baseUrl, parsed);
+
+  if (routeKind === "profile" && canUseLiveProfileEndpoint) {
+    const profileRes = await fetchPoeNinjaCodeEndpoint(
+      rawUrl,
+      profileCodeUrl,
+      client,
+      guardOptions,
+      timeoutMs,
+    );
+    if (profileRes.kind === "ok") {
+      return profileRes.build;
+    }
+  }
 
   assertNotOffline(client, `${baseUrl}/pob/raw/overview/code`);
 
@@ -442,72 +540,31 @@ export async function resolvePoeNinjaCharacterBuild(
   }
   const primaryOverview = overviewCandidates[0] ?? parsed.leagueSlug;
 
-  for (let i = 0; i < overviewCandidates.length; i += 1) {
-    const candidate = overviewCandidates[i];
-    if (candidate === undefined) {
-      continue;
-    }
+  for (const candidate of overviewCandidates) {
     const codeUrl = buildOverviewCodeUrl(baseUrl, candidate, parsed);
-    assertNotOffline(client, codeUrl);
-
-    const resp = await fetchPublicHttps(client, codeUrl, {
-      allowLoopbackForTest: options.allowLoopbackForTest,
-      resolveHost: options.resolveHost,
-      headers: CODE_FETCH_HEADERS,
+    const overviewRes = await fetchPoeNinjaCodeEndpoint(
+      rawUrl,
+      codeUrl,
+      client,
+      guardOptions,
       timeoutMs,
-      maxBytes: MAX_SHARE_XML_BYTES,
-    });
-
-    if (isBlockedFetchResponse(resp)) {
-      throw buildPoeNinjaBlockedError(rawUrl, resp, client);
+    );
+    if (overviewRes.kind === "ok") {
+      return overviewRes.build;
     }
+  }
 
-    if (resp.status === 404) {
-      if (i + 1 < overviewCandidates.length) {
-        continue;
-      }
-      throw buildPoeNinjaNotIndexedError(rawUrl, parsed, primaryOverview, client);
+  if (routeKind === "builds" && canUseLiveProfileEndpoint) {
+    const fallbackRes = await fetchPoeNinjaCodeEndpoint(
+      rawUrl,
+      profileCodeUrl,
+      client,
+      guardOptions,
+      timeoutMs,
+    );
+    if (fallbackRes.kind === "ok") {
+      return fallbackRes.build;
     }
-
-    if (resp.status !== 200) {
-      const safeUrl = echoUrl(client.redact(rawUrl));
-      throw new AppError(
-        "POE2-IMPORT-ERROR",
-        "ImportError",
-        `[POE2-FETCH-HTTP-ERROR] poe.ninja PoB2 export for '${safeUrl}' returned HTTP ${resp.status}. ${COPY_POB_GUIDANCE}`,
-        {
-          exitCode: EXIT_CODES.INVALID_ARGS,
-          hint: COPY_POB_GUIDANCE,
-          details: { status: resp.status, url: safeUrl },
-        },
-      );
-    }
-
-    const rawBody = resp.body.toString("utf8");
-    if (looksLikeHtmlChallengePage(rawBody)) {
-      throw buildPoeNinjaBlockedError(rawUrl, resp, client);
-    }
-
-    const code = trimOuterChars(rawBody.trim(), '"').trim();
-    const decoded = decodeBuildPayloadPure(code, "poe_ninja", rawUrl);
-    const squireSignals = parseSquireSignalsFromXml(decoded.xml);
-    const warnings =
-      (squireSignals.hasAscendancyNode || squireSignals.hasSquireSkill) &&
-      !squireSignals.hasSquireItemSet
-        ? [
-            "poe.ninja PoB2 export does not include Knight Squire's 6-slot equipment (character JSON is internal/Cloudflare-gated); import via PoB2 XML/pobb.in with a [Squire] ItemSet or d2core with squireGear.",
-          ]
-        : [];
-    return {
-      xml: decoded.xml,
-      code: decoded.code,
-      sourceKind: "poe_ninja_url",
-      sourceLabel: rawUrl,
-      downloadUrl: codeUrl,
-      warnings,
-      stats: {},
-      summary: {},
-    };
   }
 
   throw buildPoeNinjaNotIndexedError(rawUrl, parsed, primaryOverview, client);
